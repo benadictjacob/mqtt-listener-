@@ -73,3 +73,22 @@ create unique index if not exists customers_code_key on customers(code);
 create index if not exists customers_vendor_idx on customers(vendor_id);
 create index if not exists devices_customer_idx on devices(customer_id);
 create index if not exists telemetry_history_device_time_idx on telemetry_history(device_id, received_at desc);
+
+-- Every vendor "$...*" packet received over raw TCP or MQTT, decoded or not,
+-- including packets from IMEIs nobody has registered yet. The module resends
+-- unacknowledged packets, so identical bytes are stored once (raw_sha256).
+create table if not exists raw_packets(
+  id bigserial primary key,
+  received_at timestamptz not null default now(),
+  transport text not null check(transport in('tcp','mqtt')),
+  source text,
+  imei text not null,
+  packet_type smallint not null,
+  crc_ok boolean not null,
+  device_id text references devices(id) on delete set null,
+  raw bytea not null,
+  raw_sha256 text not null unique,
+  decoded jsonb
+);
+create index if not exists raw_packets_time_idx on raw_packets(received_at desc);
+create index if not exists raw_packets_imei_idx on raw_packets(imei, received_at desc);

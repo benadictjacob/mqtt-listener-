@@ -1,12 +1,26 @@
-# BMS MQTT ingestion probe
+# Shade Energy BMS ingestion and API
 
-Standalone MQTT broker and raw-message capture service for onboarding and testing BMS LTE units. It is independent of the BMS monitoring frontend: the broker accepts MQTT publications, and the capture worker records the original topic and bytes as JSON Lines. It does not yet decode the provider packet or write to the BMS database.
+Device ingestion, API and database for the Shade Energy BMS monitoring platform. LTE modules send the vendor's binary "$...*" packets (see `Shade_energy_packet_structure.xlsx`) to port 1883, either as **raw TCP** (the current client setup) or inside **MQTT** publications. Both paths use the same decoder and land in the same tables, mapped to devices by the IMEI in the packet header.
 
 ## Message path
 
 ```text
-BMS + LTE unit → MQTT broker (Mosquitto) → raw capture worker → captures/messages.jsonl
+LTE module ──raw TCP "$...*"──┐                      ┌─► raw_packets (every packet, any IMEI)
+                              ├─► gateway :1883 ──────┤
+LTE module ──MQTT─────────────┘   (first byte decides)└─► Mosquitto ─► capture worker ─┐
+                                                                                         ▼
+                        telemetry_history · device_current_data.raw_data · devices.last_seen_at
+                                                         │
+                                         API :8000 ◄─────┘──► web dashboard
 ```
+
+- `capture/tcp_gateway.py`: owns public port 1883. A connection starting with `$` is the vendor's raw stream: packets are split by their length field, CRC-checked, decoded and stored. Any other connection is relayed unchanged to Mosquitto, which keeps MQTT authentication.
+- `capture/vendor_packet.py`: the decoder (device info, telemetry, CAN). The telemetry sheet's bit layout is the correct one (IMEI at bits 25-74); a telemetry record is 59 bytes, not the 55 the sheet header says. Tests with captured packets: `cd capture && python -m unittest test_vendor_packet`.
+- `capture/ingest.py`: stores a decoded packet. Duplicate resends (the spec has no acknowledgement, so modules resend) are dropped by content hash. Packets from unregistered IMEIs are kept in `raw_packets` and surface as an admin alert. Device clocks that are unset (2026-07-27) are replaced by arrival time.
+- `capture/listener.py`: subscribes to every MQTT topic, logs each message to `captures/messages.jsonl`, and stores vendor packets published over MQTT through the same decoder.
+- `capture/pcap_packets.py`, `capture/vendor_packet.py <pcap>`: decode packets from a tcpdump capture of port 1883, for diagnosing devices that do not connect.
+
+CAN frames (packet type 6) are stored raw; decoding their signals with `IOT_CAN_Msg.xlsx` into pack voltage, current and SoC is the next step once a module sends them.
 
 ## Run locally
 
@@ -96,7 +110,3 @@ docker compose down                    # stop containers; data directories remai
 ```
 
 Raw captures may include IMEI, GPS and battery telemetry. Treat them as sensitive customer data. The broker logs may show publisher client IDs and source addresses; neither should be assumed to be the BMS identity. The packet IMEI is the expected device identity after the provider framing is validated.
-
-## Decoder boundary
-
-This service stores payload bytes without guessing whether the provider sends binary, UTF-8, or hex text. Decode only after confirming the MQTT payload representation, packet framing, packet length discrepancy, CRC, byte/bit order, and CAN map with the provider. Once confirmed, a decoder can be added here or integrated with the BMS backend as a separate downstream component.

@@ -435,8 +435,9 @@ async function telemetryHistory(user, id, params) {
 
 /* --------------------------------------------------------------- overview */
 
-// A device is online if it reported within this window. Matches the frontend's isOnline().
-const ONLINE_WINDOW = "interval '5 minutes'";
+// A device is online if it reported within this window: the LTE module reports every
+// ~12-13 minutes. Matches the frontend's ONLINE_WINDOW_MS.
+const ONLINE_WINDOW = "interval '20 minutes'";
 // Readings that put an online device into "needs attention".
 const HIGH_TEMPERATURE_C = 45;
 const LOW_SOC_PCT = 15;
@@ -521,18 +522,35 @@ async function overview(user) {
         detail: 'Registered but no MQTT message with this IMEI has arrived. Check the LTE module is powered and configured with this broker.' });
     } else if (!d.online) {
       alerts.push({ type: 'fault', message: `${d.name} stopped reporting`, at: d.last_seen_at, source, code: d.imei,
-        detail: 'No telemetry for more than 5 minutes.' });
+        detail: 'No telemetry for more than 20 minutes.' });
     } else {
-      if (d.temperature >= HIGH_TEMPERATURE_C) {
+      // LTE-only devices have no BMS readings yet; null must not count as a low value.
+      if (d.temperature != null && d.temperature >= HIGH_TEMPERATURE_C) {
         alerts.push({ type: 'warning', message: `${d.name} temperature ${d.temperature.toFixed(1)} °C`, at: d.last_seen_at, source, code: d.imei,
           detail: `At or above the ${HIGH_TEMPERATURE_C} °C attention threshold.` });
       }
-      if (d.soc <= LOW_SOC_PCT) {
+      if (d.soc != null && d.soc <= LOW_SOC_PCT) {
         alerts.push({ type: 'warning', message: `${d.name} state of charge ${d.soc.toFixed(1)} %`, at: d.last_seen_at, source, code: d.imei,
           detail: `At or below the ${LOW_SOC_PCT} % attention threshold.` });
       }
     }
   }
+  // Modules sending data under an IMEI nobody has registered (admin only: the
+  // packet has no customer yet, so no vendor or customer may see it).
+  if (user.role === 'admin') {
+    const unknown = await query(
+      `select imei, count(*)::int as packets, max(received_at) as last_at, max(source) as source
+       from raw_packets where device_id is null and crc_ok and received_at > now() - interval '7 days'
+         and imei not in (select imei from devices)
+       group by imei order by last_at desc limit 5`,
+    );
+    for (const u of unknown) {
+      alerts.push({ type: 'warning', message: `Unregistered device ${u.imei} is sending data`, at: u.last_at,
+        source: `${u.packets} packets in 7 days`, code: u.imei,
+        detail: 'Register a device with this IMEI under the right customer to start storing its data.' });
+    }
+  }
+
   const severity = { fault: 0, warning: 1, info: 2 };
   alerts.sort((a, b) => severity[a.type] - severity[b.type] || new Date(b.at) - new Date(a.at));
 

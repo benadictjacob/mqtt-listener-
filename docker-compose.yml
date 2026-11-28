@@ -37,7 +37,7 @@ services:
       SMTP_PASSWORD: ${SMTP_PASSWORD:-}
       MAIL_FROM: ${MAIL_FROM:-}
     ports:
-      - "127.0.0.1:8000:8000"
+      - "127.0.0.1:${API_HOST_PORT:-8000}:8000"
 
   # Public website: the built frontend plus a /api proxy. Only started with
   # COMPOSE_PROFILES=web (servers); locally the Vite dev server is used instead.
@@ -77,8 +77,10 @@ services:
     image: eclipse-mosquitto:2
     restart: unless-stopped
     env_file: .env
+    # Not published: devices reach it through the gateway's public port 1883.
+    # 127.0.0.1:1884 is for debugging from the host only.
     ports:
-      - "${MQTT_BIND_ADDRESS:-127.0.0.1}:${MQTT_PORT:-1883}:1883"
+      - "127.0.0.1:1884:1883"
     volumes:
       - ./mosquitto/mosquitto.conf:/mosquitto/config/mosquitto.conf:ro
       - ./mosquitto/entrypoint.sh:/mosquitto/config/entrypoint.sh:ro
@@ -98,3 +100,21 @@ services:
       DATABASE_URL: postgresql://bms:bms-local-pass@postgres:5432/bms
     volumes:
       - ./captures:/app/captures
+
+  # Public device port. Raw "$...*" TCP packets are decoded and stored by IMEI;
+  # every other connection (MQTT) is relayed unchanged to the broker.
+  gateway:
+    build: ./capture
+    restart: unless-stopped
+    command: ["python", "tcp_gateway.py"]
+    depends_on:
+      broker:
+        condition: service_started
+      postgres:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgresql://bms:bms-local-pass@postgres:5432/bms
+      MQTT_BROKER_HOST: broker
+      MQTT_BROKER_PORT: "1883"
+    ports:
+      - "${MQTT_BIND_ADDRESS:-127.0.0.1}:${MQTT_PORT:-1883}:1883"

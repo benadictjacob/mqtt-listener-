@@ -17,6 +17,9 @@ from pathlib import Path
 import paho.mqtt.client as mqtt
 import psycopg
 
+from ingest import Store
+from vendor_packet import split_stream
+
 
 BROKER_HOST = os.environ.get("MQTT_BROKER_HOST", "broker")
 BROKER_PORT = int(os.environ.get("MQTT_BROKER_PORT", "1883"))
@@ -25,6 +28,7 @@ PASSWORD = os.environ["MQTT_CAPTURE_PASSWORD"]
 CAPTURE_FILE = Path(os.environ.get("CAPTURE_FILE", "/app/captures/messages.jsonl"))
 MAX_PREVIEW_BYTES = 512
 DATABASE_URL = os.environ.get("DATABASE_URL", "postgresql://bms:bms-local-pass@postgres:5432/bms")
+store = Store(DATABASE_URL)
 
 CAPTURE_FILE.parent.mkdir(parents=True, exist_ok=True)
 handler = RotatingFileHandler(
@@ -91,7 +95,25 @@ def on_message(client: mqtt.Client, userdata: object, message: mqtt.MQTTMessage)
     if text_preview is not None:
         record["payload_text_preview"] = text_preview
     logger.info(json.dumps(record, ensure_ascii=True, separators=(",", ":")))
-    # Demo envelope only. Real vendor packets require their confirmed decoder.
+    # Vendor "$...*" packets, sent as raw bytes or as hex text, go through the same
+    # decoder and store as raw TCP packets (see tcp_gateway.py).
+    vendor_bytes = payload if payload[:1] == b"$" else None
+    if vendor_bytes is None and representation == "hex_text" and text_preview and text_preview[:2] == "24":
+        vendor_bytes = binascii.unhexlify("".join(payload.decode("ascii").split()))
+    if vendor_bytes is not None:
+        packets, rest = split_stream(vendor_bytes)
+        for packet in packets:
+            try:
+                status = store.save(packet, "mqtt", message.topic)
+            except Exception as error:
+                status = f"store_error: {error}"
+            logger.info(json.dumps({"event": "mqtt_vendor_packet", "topic": message.topic, "imei": str(packet.imei),
+                                    "type": packet.type_name, "crc_ok": packet.crc_ok, "status": status}))
+        if rest:
+            logger.warning(json.dumps({"event": "mqtt_vendor_undecoded_bytes", "topic": message.topic, "count": len(rest)}))
+        return
+
+    # Demo envelope only (simulate_device.py).
     try:
         envelope = json.loads(payload.decode("utf-8"))
         if envelope.get("test_only") and envelope.get("imei"):
