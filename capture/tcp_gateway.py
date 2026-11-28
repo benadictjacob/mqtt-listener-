@@ -107,6 +107,8 @@ async def relay_to_broker(first: bytes, reader: asyncio.StreamReader, writer: as
             while chunk := await src.read(65536):
                 dst.write(chunk)
                 await dst.drain()
+        except (ConnectionError, OSError):
+            pass  # either side hung up abruptly; closing the other side is all there is to do
         finally:
             dst.close()
 

@@ -125,7 +125,7 @@ def on_message(client: mqtt.Client, userdata: object, message: mqtt.MQTTMessage)
                     logger.warning(json.dumps({"event":"unknown_imei","imei":str(envelope["imei"])}))
                     return
                 conn.execute("""insert into device_current_data(device_id,received_at,voltage,current,power,soc,soh,temperature,status,raw_data)
-                    values(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) on conflict(device_id) do update set received_at=excluded.received_at,voltage=excluded.voltage,current=excluded.current,power=excluded.power,soc=excluded.soc,soh=excluded.soh,temperature=excluded.temperature,status=excluded.status,raw_data=excluded.raw_data""",
+                    values(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) on conflict(device_id) do update set received_at=excluded.received_at,voltage=excluded.voltage,current=excluded.current,power=excluded.power,soc=excluded.soc,soh=excluded.soh,temperature=excluded.temperature,status=excluded.status,raw_data=device_current_data.raw_data || excluded.raw_data""",
                     (row[0],received,metrics.get("voltage"),metrics.get("current"),metrics.get("power"),metrics.get("soc"),metrics.get("soh"),metrics.get("temperature"),"Normal",json.dumps(envelope)))
                 conn.execute("insert into telemetry_history(device_id,received_at,payload) values(%s,%s,%s)",(row[0],received,json.dumps(envelope)))
                 conn.execute("update devices set last_seen_at=%s where id=%s",(received,row[0]))
