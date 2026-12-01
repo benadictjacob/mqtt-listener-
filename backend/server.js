@@ -385,15 +385,18 @@ async function getDevice(user, id) {
 }
 
 async function createDevice(req, user) {
-  requireRole(user, 'admin', 'customer');
+  requireRole(user, 'admin', 'vendor', 'customer');
   const body = await readBody(req);
   const name = requireText(body, 'name', 'Device name');
   const imei = requireText(body, 'imei', 'IMEI', 20).replace(/\s/g, '');
   if (!/^\d{15}$/.test(imei)) throw new HttpError(400, 'IMEI must be exactly 15 digits');
-  // Customers always register to themselves; only an admin chooses the customer.
+  // Customers always register to themselves; admins and vendors choose the customer,
+  // and a vendor only among its own customers.
   const customerId = user.role === 'customer' ? user.customer_id : requireText(body, 'customer_id', 'Customer');
   const [customer] = await query('select id,name,vendor_id from customers where id=$1', [customerId]);
-  if (!customer) throw new HttpError(400, 'Customer not found');
+  if (!customer || (user.role === 'vendor' && customer.vendor_id !== user.vendor_id)) {
+    throw new HttpError(400, 'Customer not found');
+  }
   try {
     const [device] = await query(
       `insert into devices(customer_id,imei,name,device_type,location,created_by) values($1,$2,$3,$4,$5,$6)
@@ -427,7 +430,8 @@ async function telemetryHistory(user, id, params) {
          (payload->'telemetry'->>'soc')::float8 as soc,
          (payload->'telemetry'->>'soh')::float8 as soh,
          (payload->'telemetry'->>'temperature')::float8 as temperature
-       from telemetry_history where device_id=$1 order by received_at desc limit $2
+       from telemetry_history where device_id=$1 and payload ? 'telemetry'  -- battery readings only, not LTE/CAN packets
+       order by received_at desc limit $2
      ) recent order by received_at`,
     [id, limit],
   );
