@@ -3,7 +3,10 @@
 Shared by tcp_gateway.py (raw TCP) and listener.py (packets published over
 MQTT), so both transports end up in the same tables:
 
-  raw_packets          every packet, registered IMEI or not (deduplicated by bytes)
+  raw_packets          every valid packet of a registered device (deduplicated by bytes)
+
+Packets with a bad checksum or an IMEI no device is registered under are not
+stored anywhere.
   telemetry_history    one row per decoded record of a registered device
   device_current_data  latest LTE status merged into raw_data; BMS columns untouched
   devices.last_seen_at
@@ -54,25 +57,25 @@ class Store:
                 raise
 
     def _save(self, conn: psycopg.Connection, packet: Packet, transport: str, source: str) -> str:
+        # Only packets from registered devices are kept; anything else is dropped
+        # here and appears only in the gateway's log line.
+        if not packet.crc_ok:
+            return "bad_crc"
+        row = conn.execute("select id from devices where imei=%s", (str(packet.imei),)).fetchone()
+        if not row:
+            return "unknown_imei"
+        device_id = row[0]
         arrived = datetime.now(timezone.utc)
-        imei = str(packet.imei)
-        if packet.crc_ok:
-            decode(packet)
-        row = conn.execute("select id from devices where imei=%s", (imei,)).fetchone()
-        device_id = row[0] if row else None
+        decode(packet)
         with conn.transaction():
             inserted = conn.execute(
                 """insert into raw_packets(received_at,transport,source,imei,packet_type,crc_ok,device_id,raw,raw_sha256,decoded)
-                   values(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) on conflict(raw_sha256) do nothing returning id""",
-                (arrived, transport, source, imei, packet.type, packet.crc_ok, device_id, packet.raw,
-                 hashlib.sha256(packet.raw).hexdigest(), json.dumps(packet.records) if packet.crc_ok else None),
+                   values(%s,%s,%s,%s,%s,true,%s,%s,%s,%s) on conflict(raw_sha256) do nothing returning id""",
+                (arrived, transport, source, str(packet.imei), packet.type, device_id, packet.raw,
+                 hashlib.sha256(packet.raw).hexdigest(), json.dumps(packet.records)),
             ).fetchone()
             if not inserted:
                 return "duplicate"
-            if not packet.crc_ok:
-                return "bad_crc"
-            if not device_id:
-                return "unknown_imei"
             self._apply(conn, device_id, packet, transport, arrived)
         return "stored"
 

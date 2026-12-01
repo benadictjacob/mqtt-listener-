@@ -535,22 +535,6 @@ async function overview(user) {
       }
     }
   }
-  // Modules sending data under an IMEI nobody has registered (admin only: the
-  // packet has no customer yet, so no vendor or customer may see it).
-  if (user.role === 'admin') {
-    const unknown = await query(
-      `select imei, count(*)::int as packets, max(received_at) as last_at, max(source) as source
-       from raw_packets where device_id is null and crc_ok and received_at > now() - interval '7 days'
-         and imei not in (select imei from devices)
-       group by imei order by last_at desc limit 5`,
-    );
-    for (const u of unknown) {
-      alerts.push({ type: 'warning', message: `Unregistered device ${u.imei} is sending data`, at: u.last_at,
-        source: `${u.packets} packets in 7 days`, code: u.imei,
-        detail: 'Register a device with this IMEI under the right customer to start storing its data.' });
-    }
-  }
-
   const severity = { fault: 0, warning: 1, info: 2 };
   alerts.sort((a, b) => severity[a.type] - severity[b.type] || new Date(b.at) - new Date(a.at));
 
