@@ -107,6 +107,8 @@ services:
     build: ./capture
     restart: unless-stopped
     command: ["python", "tcp_gateway.py"]
+    volumes:
+      - ./captures:/app/captures   # gateway.jsonl: every byte received, kept across rebuilds
     depends_on:
       broker:
         condition: service_started
@@ -116,5 +118,7 @@ services:
       DATABASE_URL: postgresql://bms:bms-local-pass@postgres:5432/bms
       MQTT_BROKER_HOST: broker
       MQTT_BROKER_PORT: "1883"
+      # "on" passes MQTT clients through to the broker; off logs everything as raw TCP.
+      GATEWAY_MQTT_RELAY: ${GATEWAY_MQTT_RELAY:-off}
     ports:
       - "${MQTT_BIND_ADDRESS:-127.0.0.1}:${MQTT_PORT:-1883}:1883"

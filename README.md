@@ -14,7 +14,7 @@ LTE module ──MQTT─────────────┘   (first byte de
                                          API :8000 ◄─────┘──► web dashboard
 ```
 
-- `capture/tcp_gateway.py`: owns public port 1883. A connection starting with `$` is the vendor's raw stream: packets are split by their length field, CRC-checked, decoded and stored. Any other connection is relayed unchanged to Mosquitto, which keeps MQTT authentication.
+- `capture/tcp_gateway.py`: owns public port 1883. Every byte a device sends is logged as it arrives (hex, with millisecond timestamps) to stdout and `captures/gateway.jsonl` (rotated 50 MB x 20), then cut into packets by their length field, CRC-checked, decoded and stored; unparsable bytes are logged, never dropped silently, and any packet type is accepted. MQTT pass-through to Mosquitto is off by default (`GATEWAY_MQTT_RELAY=on` enables it; MQTT CONNECT payloads are never logged).
 - `capture/vendor_packet.py`: the decoder (device info, telemetry, CAN). The telemetry sheet's bit layout is the correct one (IMEI at bits 25-74); a telemetry record is 59 bytes, not the 55 the sheet header says. Tests with captured packets: `cd capture && python -m unittest test_vendor_packet`.
 - `capture/ingest.py`: stores a decoded packet. Duplicate resends (the spec has no acknowledgement, so modules resend) are dropped by content hash. Packets from unregistered IMEIs, or with a bad checksum, are dropped without being stored or shown anywhere; the gateway logs one `tcp_packet` line with status `unknown_imei` or `bad_crc`. Device clocks that are unset (2026-07-27) are replaced by arrival time.
 - `capture/listener.py`: subscribes to every MQTT topic, logs each message to `captures/messages.jsonl`, and stores vendor packets published over MQTT through the same decoder.
