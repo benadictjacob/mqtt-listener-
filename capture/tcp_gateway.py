@@ -16,6 +16,7 @@ import json
 import logging
 import os
 import signal
+import socket
 import sys
 
 from ingest import Store
@@ -27,7 +28,10 @@ BROKER_PORT = int(os.environ.get("MQTT_BROKER_PORT", "1883"))
 DATABASE_URL = os.environ["DATABASE_URL"]
 
 FIRST_BYTE_TIMEOUT = 30  # seconds a new connection may stay silent
-RAW_IDLE_TIMEOUT = 300  # seconds between raw packets before we hang up
+# Seconds between raw packets before we hang up. The module keeps one connection
+# open and reports every several minutes (~12-13 on 18 Nov); a 5-minute limit cut
+# it off between reports and made it reconnect, so allow well over one interval.
+RAW_IDLE_TIMEOUT = int(os.environ.get("RAW_IDLE_TIMEOUT", "1800"))
 MAX_BUFFER = 64 * 1024  # a packet is at most 10 + 4095 + 2 bytes
 MAX_CONNECTIONS = 5000
 
@@ -63,6 +67,18 @@ def resync(buffer: bytes) -> bytes:
     if len(buffer) < end or buffer[end - 2] == 0x2A:
         return buffer  # body still arriving, or well-formed (split_stream takes it)
     return skip_to_next_start(buffer)
+
+
+def enable_keepalive(writer: asyncio.StreamWriter) -> None:
+    """Probe an idle device connection so one that died silently (lost coverage)
+    is closed within ~10 minutes instead of holding a slot until the idle timeout."""
+    sock = writer.get_extra_info("socket")
+    if sock is None:
+        return
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+    for name, value in (("TCP_KEEPIDLE", 300), ("TCP_KEEPINTVL", 60), ("TCP_KEEPCNT", 5)):
+        if hasattr(socket, name):
+            sock.setsockopt(socket.IPPROTO_TCP, getattr(socket, name), value)
 
 
 async def raw_session(first: bytes, reader: asyncio.StreamReader, peer: str) -> None:
@@ -128,6 +144,7 @@ async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> 
             first = await asyncio.wait_for(reader.read(1), FIRST_BYTE_TIMEOUT)
             if first == b"$":
                 event("tcp_connected", source=peer)
+                enable_keepalive(writer)
                 await raw_session(first, reader, peer)
             elif first:
                 await relay_to_broker(first, reader, writer)
