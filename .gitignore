@@ -6,6 +6,6 @@ certs/
 *.pem
 __pycache__/
 *.py[cod]
-postgres-data/
+postgres-data*/
 node_modules/
 .env.live
