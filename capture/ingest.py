@@ -21,7 +21,11 @@ from datetime import datetime, timedelta, timezone
 
 import psycopg
 
+from can_signals import battery_readings, decode_frame
 from vendor_packet import Packet, decode
+
+# device_current_data columns filled from decoded CAN (and by the JSON simulator).
+BATTERY_FIELDS = ("voltage", "current", "power", "soc", "soh", "temperature")
 
 # Device clocks read 2026-07-27 before the module gets network time; such a
 # timestamp is replaced by the arrival time rather than filed months back.
@@ -95,22 +99,69 @@ class Store:
         elif kind == "device_info":
             state = {"device_info": packet.records[0]}
         elif kind == "can":
-            conn.execute(
-                "insert into telemetry_history(device_id,received_at,payload) values(%s,%s,%s)",
-                (device_id, arrived, json.dumps({"source": transport, "packet": kind, "can": packet.records})),
-            )
-            state = {"can_frames": packet.records}
+            self._apply_can(conn, device_id, packet, transport, arrived)
+            state = None
         else:
             state = None
         # Merge into raw_data so LTE status never overwrites BMS readings (and vice versa).
         if state is not None:
             conn.execute(
                 """insert into device_current_data(device_id,received_at,raw_data) values(%s,%s,%s)
-                   on conflict(device_id) do update set received_at=excluded.received_at,
+                   on conflict(device_id) do update set
+                     received_at=greatest(device_current_data.received_at, excluded.received_at),
                      raw_data=device_current_data.raw_data || excluded.raw_data""",
                 (device_id, arrived, json.dumps(state)),
             )
         conn.execute(
             "update devices set last_seen_at=%s where id=%s and (last_seen_at is null or last_seen_at<%s)",
             (arrived, device_id, arrived),
+        )
+
+    def _apply_can(self, conn: psycopg.Connection, device_id: str, packet: Packet, transport: str, arrived: datetime) -> None:
+        """Decode each frame's signals, keep the latest frame per rack and message, and
+        fill the battery fields and history from the frames that passed the range checks."""
+        at = record_time(packet.records[0], arrived) if packet.records else arrived
+        frames = []
+        for frame in packet.records:
+            decoded = decode_frame(int(frame["can_id"], 16), bytes.fromhex(frame["data"]))
+            frames.append({**frame, **(decoded or {"message": None, "rack": None, "valid": False, "signals": {}})})
+
+        row = conn.execute(
+            "select raw_data->'can', received_at from device_current_data where device_id=%s for update", (device_id,),
+        ).fetchone()
+        latest = (row[0] if row and row[0] else {}) or {}
+        for f in frames:
+            if f["message"] is None:
+                continue
+            racks = latest.setdefault(str(f["rack"]), {})
+            previous = racks.get(f["message"])
+            if previous is None or previous["time_utc"] <= f["time_utc"]:  # never let an older frame win
+                racks[f["message"]] = {k: f[k] for k in ("can_id", "dlc", "data", "time_utc", "valid", "signals", "invalid")}
+
+        # Battery fields come from the lowest-numbered rack (rack 0 on a single-rack system).
+        rack_ids = sorted(latest, key=int)
+        readings = battery_readings(latest[rack_ids[0]]) if rack_ids else {}
+        fresh_valid = any(f["valid"] for f in frames)
+
+        conn.execute(
+            "insert into telemetry_history(device_id,received_at,payload) values(%s,%s,%s)",
+            (device_id, at, json.dumps({
+                "source": transport, "packet": "can", "can": frames,
+                # Only when this message carried a usable frame, so test patterns add no chart points.
+                **({"telemetry": {k: readings[k] for k in BATTERY_FIELDS if k in readings}}
+                   if fresh_valid and any(k in readings for k in BATTERY_FIELDS) else {}),
+            })),
+        )
+        state = {"can": latest, "can_received_at": at.isoformat(), "can_frames": packet.records,
+                 "bms_faults": readings.get("faults", [])}
+        columns = {k: readings[k] for k in (*BATTERY_FIELDS, "status") if k in readings}
+        names = ",".join(columns)
+        conn.execute(
+            f"""insert into device_current_data(device_id,received_at,raw_data{',' + names if names else ''})
+                values(%s,%s,%s{',%s' * len(columns)})
+                on conflict(device_id) do update set
+                  received_at=greatest(device_current_data.received_at, excluded.received_at),
+                  raw_data=device_current_data.raw_data || excluded.raw_data
+                  {''.join(f',{c}=excluded.{c}' for c in columns)}""",
+            (device_id, arrived, json.dumps(state), *columns.values()),
         )

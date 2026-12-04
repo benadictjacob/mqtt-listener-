@@ -513,7 +513,7 @@ async function overview(user) {
   const alertRows = await query(
     `with scoped as (${scoped})
      select s.name, s.imei, s.customer_name, s.location, s.last_seen_at, s.created_at,
-       cd.temperature, cd.soc,
+       cd.temperature, cd.soc, cd.status, cd.raw_data->'bms_faults' as bms_faults,
        s.last_seen_at > now() - ${ONLINE_WINDOW} as online
      from scoped s left join device_current_data cd on cd.device_id = s.id`,
     scope.args,
@@ -523,11 +523,16 @@ async function overview(user) {
     const source = [d.customer_name, d.location].filter(Boolean).join(' · ');
     if (!d.last_seen_at) {
       alerts.push({ type: 'info', message: `${d.name} has not reported yet`, at: d.created_at, source, code: d.imei,
-        detail: 'Registered but no MQTT message with this IMEI has arrived. Check the LTE module is powered and configured with this broker.' });
+        detail: 'Registered but no message with this IMEI has arrived. Check the LTE module is powered and configured with this server.' });
     } else if (!d.online) {
       alerts.push({ type: 'fault', message: `${d.name} stopped reporting`, at: d.last_seen_at, source, code: d.imei,
         detail: 'No telemetry for more than 20 minutes.' });
     } else {
+      const faults = Array.isArray(d.bms_faults) ? d.bms_faults : [];
+      if (d.status === 'Fault' && faults.length) {
+        alerts.push({ type: 'fault', message: `${d.name} BMS fault: ${faults.map((f) => f.replace(/_/g, ' ')).join(', ')}`,
+          at: d.last_seen_at, source, code: d.imei, detail: 'Reported in the BMS Rack Faults 1 CAN message.' });
+      }
       // LTE-only devices have no BMS readings yet; null must not count as a low value.
       if (d.temperature != null && d.temperature >= HIGH_TEMPERATURE_C) {
         alerts.push({ type: 'warning', message: `${d.name} temperature ${d.temperature.toFixed(1)} °C`, at: d.last_seen_at, source, code: d.imei,
