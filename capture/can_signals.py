@@ -43,8 +43,9 @@ MESSAGES: dict[int, dict] = {
         ("cycle_count", 32, 16, 1, 0, "", None),
     ]},
     0x08200083: {"name": "Rack Status 9", "signals": [
-        ("ah_discharged", 0, 32, 1, 0, "Ah", None),
-        ("ah_charged", 32, 32, 1, 0, "Ah", None),  # the sheet says 64 bits, which cannot fit; 32 assumed
+        # Lifetime totals; 10 million Ah is far beyond any rack's life, so larger means bad data.
+        ("ah_discharged", 0, 32, 1, 0, "Ah", (0, 10_000_000)),
+        ("ah_charged", 32, 32, 1, 0, "Ah", (0, 10_000_000)),  # the sheet says 64 bits, which cannot fit; 32 assumed
     ]},
     0x08200033: {"name": "Rack Status 4", "signals": [
         ("min_cell_voltage", 0, 16, 0.001, 0, "V", (0, 5)),
@@ -107,6 +108,12 @@ def decode_frame(can_id: int, data: bytes) -> dict | None:
         signals[name] = value
         if limits and not (limits[0] <= value <= limits[1]):
             invalid.append(name)
+    # A rack minimum above its maximum (e.g. min cell voltage > max) cannot be real data.
+    for name in list(signals):
+        if name.startswith("min_") and not name.endswith("_index"):
+            peer = "max_" + name[4:]
+            if peer in signals and signals[name] > signals[peer]:
+                invalid += [name, peer]
     return {"message": spec["name"], "rack": rack, "valid": not invalid, "signals": signals, "invalid": invalid}
 
 

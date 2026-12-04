@@ -18,7 +18,7 @@ class CanSignalTest(unittest.TestCase):
         self.assertEqual(decode_frame(0x09220003, FIRST_TEST_FRAME)["message"], "Rack Status 1")
 
     def test_out_of_range_frames_are_invalid_and_not_used(self):
-        for can_id in (0x09200003, 0x09200013, 0x08200043, 0x08200033):
+        for can_id in (0x09200003, 0x09200013, 0x08200033, 0x08200043, 0x08200053, 0x08200063, 0x08200083):
             self.assertFalse(decode_frame(can_id, TEST_PATTERN)["valid"], hex(can_id))
         readings = battery_readings({"Rack Status 1": decode_frame(0x09200003, TEST_PATTERN)})
         self.assertNotIn("voltage", readings)
