@@ -437,6 +437,26 @@ async function telemetryHistory(user, id, params) {
   );
 }
 
+/** Every stored BMS CAN frame of a device, oldest first, from the newest `limit`
+    CAN messages: one row per frame with its rack, message, values and whether it
+    passed the range checks. The device page plots each rack from these. */
+async function rackHistory(user, id, params) {
+  await getDevice(user, id);
+  const limit = Math.min(Math.max(parseInt(params.get('limit'), 10) || 500, 1), 5000);
+  return query(
+    `select h.received_at, f->>'time_utc' as time_utc, (f->>'rack')::int as rack, f->>'message' as message,
+       f->>'can_id' as can_id, coalesce((f->>'valid')::boolean, false) as valid, f->'signals' as signals
+     from (
+       select received_at, payload from telemetry_history
+       where device_id=$1 and payload->>'packet'='can'
+       order by received_at desc limit $2
+     ) h, jsonb_array_elements(h.payload->'can') f
+     where f->>'message' is not null
+     order by h.received_at, f->>'time_utc'`,
+    [id, limit],
+  );
+}
+
 /* --------------------------------------------------------------- overview */
 
 // A device is online if it reported within this window: the LTE module reports every
@@ -512,7 +532,7 @@ async function overview(user) {
 
   const alertRows = await query(
     `with scoped as (${scoped})
-     select s.name, s.imei, s.customer_name, s.location, s.last_seen_at, s.created_at,
+     select s.id, s.name, s.imei, s.customer_name, s.location, s.last_seen_at, s.created_at,
        cd.temperature, cd.soc, cd.status, cd.raw_data->'bms_faults' as bms_faults, cd.raw_data->'bms_rack_faults' as bms_rack_faults,
        cd.raw_data->'can' as can,
        s.last_seen_at > now() - ${ONLINE_WINDOW} as online
@@ -522,38 +542,47 @@ async function overview(user) {
   const alerts = [];
   for (const d of alertRows) {
     const source = [d.customer_name, d.location].filter(Boolean).join(' · ');
+    // Every alert names the device it belongs to, and the rack and device-page tab
+    // that explain it, so the dashboards can open it directly.
+    const link = (tab, rack = null) => ({ device_id: d.id, tab, rack });
     // A rack whose latest CAN message has values outside the plausible ranges is
     // shown on the device page as sent, and flagged here whether or not the
     // device is still online: the BMS (or its test tool) is sending bad data.
     for (const r of outOfRangeRacks(d.can)) {
       alerts.push({ type: 'warning', message: `${d.name} rack ${r.rack + 1} sent out-of-range BMS data (${r.messages.length} message${r.messages.length === 1 ? '' : 's'})`,
-        at: r.at, source, code: d.imei,
+        at: r.at, source, code: d.imei, ...link('racks', r.rack),
         detail: `${r.messages.map((m) => `${m.name}: ${m.values}`).join('; ')}. Shown on the device page as received; not used in the device totals.` });
     }
     if (!d.last_seen_at) {
-      alerts.push({ type: 'info', message: `${d.name} has not reported yet`, at: d.created_at, source, code: d.imei,
+      alerts.push({ type: 'info', message: `${d.name} has not reported yet`, at: d.created_at, source, code: d.imei, ...link('overview'),
         detail: 'Registered but no message with this IMEI has arrived. Check the LTE module is powered and configured with this server.' });
     } else if (!d.online) {
-      alerts.push({ type: 'fault', message: `${d.name} stopped reporting`, at: d.last_seen_at, source, code: d.imei,
+      alerts.push({ type: 'fault', message: `${d.name} stopped reporting`, at: d.last_seen_at, source, code: d.imei, ...link('overview'),
         detail: 'No telemetry for more than 20 minutes.' });
     } else {
       const faults = Array.isArray(d.bms_faults) ? d.bms_faults : [];
       if (d.status === 'Fault' && faults.length) {
-        // Name the rack (CAN rack ID + 1, as on the device page) when the BMS reported per rack.
+        // One alert per rack (CAN rack ID + 1, as on the device page), linked to that rack.
         const perRack = d.bms_rack_faults && typeof d.bms_rack_faults === 'object' ? Object.entries(d.bms_rack_faults) : [];
-        const text = perRack.length
-          ? perRack.map(([rack, names]) => `rack ${Number(rack) + 1}: ${names.map((f) => f.replace(/_/g, ' ')).join(', ')}`).join('; ')
-          : faults.map((f) => f.replace(/_/g, ' ')).join(', ');
-        alerts.push({ type: 'fault', message: `${d.name} BMS fault: ${text}`,
-          at: d.last_seen_at, source, code: d.imei, detail: 'Reported in the BMS Rack Faults 1 CAN message.' });
+        const words = (names) => names.map((f) => f.replace(/_/g, ' ')).join(', ');
+        if (perRack.length) {
+          for (const [rack, names] of perRack) {
+            alerts.push({ type: 'fault', message: `${d.name} rack ${Number(rack) + 1} BMS fault: ${words(names)}`,
+              at: d.last_seen_at, source, code: d.imei, ...link('racks', Number(rack)),
+              detail: 'Reported in the rack\'s latest Rack Faults 1 CAN message.' });
+          }
+        } else {
+          alerts.push({ type: 'fault', message: `${d.name} BMS fault: ${words(faults)}`,
+            at: d.last_seen_at, source, code: d.imei, ...link('alerts'), detail: 'Reported in the BMS Rack Faults 1 CAN message.' });
+        }
       }
       // LTE-only devices have no BMS readings yet; null must not count as a low value.
       if (d.temperature != null && d.temperature >= HIGH_TEMPERATURE_C) {
-        alerts.push({ type: 'warning', message: `${d.name} temperature ${d.temperature.toFixed(1)} °C`, at: d.last_seen_at, source, code: d.imei,
+        alerts.push({ type: 'warning', message: `${d.name} temperature ${d.temperature.toFixed(1)} °C`, at: d.last_seen_at, source, code: d.imei, ...link('racks'),
           detail: `At or above the ${HIGH_TEMPERATURE_C} °C attention threshold.` });
       }
       if (d.soc != null && d.soc <= LOW_SOC_PCT) {
-        alerts.push({ type: 'warning', message: `${d.name} state of charge ${d.soc.toFixed(1)} %`, at: d.last_seen_at, source, code: d.imei,
+        alerts.push({ type: 'warning', message: `${d.name} state of charge ${d.soc.toFixed(1)} %`, at: d.last_seen_at, source, code: d.imei, ...link('racks'),
           detail: `At or below the ${LOW_SOC_PCT} % attention threshold.` });
       }
     }
@@ -626,6 +655,9 @@ async function route(req, res) {
   }
   if (m === 'GET' && (match = p.match(/^\/api\/devices\/([^/]+)\/telemetry\/history$/))) {
     return send(res, 200, await telemetryHistory(user, decodeURIComponent(match[1]), url.searchParams));
+  }
+  if (m === 'GET' && (match = p.match(/^\/api\/devices\/([^/]+)\/racks\/history$/))) {
+    return send(res, 200, await rackHistory(user, decodeURIComponent(match[1]), url.searchParams));
   }
   if (m === 'GET' && (match = p.match(/^\/api\/devices\/([^/]+)$/))) {
     return send(res, 200, await getDevice(user, decodeURIComponent(match[1])));
