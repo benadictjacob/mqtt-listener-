@@ -514,6 +514,7 @@ async function overview(user) {
     `with scoped as (${scoped})
      select s.name, s.imei, s.customer_name, s.location, s.last_seen_at, s.created_at,
        cd.temperature, cd.soc, cd.status, cd.raw_data->'bms_faults' as bms_faults, cd.raw_data->'bms_rack_faults' as bms_rack_faults,
+       cd.raw_data->'can' as can,
        s.last_seen_at > now() - ${ONLINE_WINDOW} as online
      from scoped s left join device_current_data cd on cd.device_id = s.id`,
     scope.args,
@@ -521,6 +522,14 @@ async function overview(user) {
   const alerts = [];
   for (const d of alertRows) {
     const source = [d.customer_name, d.location].filter(Boolean).join(' · ');
+    // A rack whose latest CAN message has values outside the plausible ranges is
+    // shown on the device page as sent, and flagged here whether or not the
+    // device is still online: the BMS (or its test tool) is sending bad data.
+    for (const r of outOfRangeRacks(d.can)) {
+      alerts.push({ type: 'warning', message: `${d.name} rack ${r.rack + 1} sent out-of-range BMS data (${r.messages.length} message${r.messages.length === 1 ? '' : 's'})`,
+        at: r.at, source, code: d.imei,
+        detail: `${r.messages.map((m) => `${m.name}: ${m.values}`).join('; ')}. Shown on the device page as received; not used in the device totals.` });
+    }
     if (!d.last_seen_at) {
       alerts.push({ type: 'info', message: `${d.name} has not reported yet`, at: d.created_at, source, code: d.imei,
         detail: 'Registered but no message with this IMEI has arrived. Check the LTE module is powered and configured with this server.' });
@@ -553,6 +562,27 @@ async function overview(user) {
   alerts.sort((a, b) => severity[a.type] - severity[b.type] || new Date(b.at) - new Date(a.at));
 
   return { counts, fleet, availability, activity, alerts: alerts.slice(0, 10) };
+}
+
+/** Racks in raw_data.can (CAN rack ID -> message -> latest frame) whose latest
+    frame of any message failed the range checks, with the offending values. */
+function outOfRangeRacks(can) {
+  if (!can || typeof can !== 'object') return [];
+  const out = [];
+  for (const [rack, messages] of Object.entries(can)) {
+    const bad = Object.entries(messages || {})
+      .filter(([, f]) => f && f.valid === false)
+      .map(([name, f]) => {
+        const keys = [...new Set(Array.isArray(f.invalid) ? f.invalid : [])];
+        const values = keys.map((k) => `${k.replace(/_/g, ' ')} ${f.signals?.[k]}`).join(', ');
+        return { name, values, at: f.time_utc ? `${f.time_utc.replace(' ', 'T')}Z` : null };
+      });
+    if (bad.length) {
+      const at = bad.map((b) => b.at).filter(Boolean).sort().pop() ?? null;
+      out.push({ rack: Number(rack), messages: bad, at });
+    }
+  }
+  return out.sort((a, b) => a.rack - b.rack);
 }
 
 /* ---------------------------------------------------------------- router */
