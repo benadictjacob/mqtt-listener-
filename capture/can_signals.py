@@ -19,7 +19,12 @@ patterns (the 5B 5C 45 56 ... frames of 4 Dec) cannot raise false alarms.
 
 from __future__ import annotations
 
+from datetime import datetime, timedelta
+
 RACK_SHIFT, RACK_MASK = 17, 0xF
+# A rack whose latest frame is older than the newest rack's by more than this is
+# left out of the device-level figures (it has stopped reporting).
+RACK_FRESHNESS = timedelta(minutes=30)
 
 # signal: (name, start bit, bits, scale, offset, unit, (min, max) or None)
 MESSAGES: dict[int, dict] = {
@@ -115,6 +120,61 @@ def decode_frame(can_id: int, data: bytes) -> dict | None:
             if peer in signals and signals[name] > signals[peer]:
                 invalid += [name, peer]
     return {"message": spec["name"], "rack": rack, "valid": not invalid, "signals": signals, "invalid": invalid}
+
+
+def _frame_time(frame: dict) -> datetime | None:
+    try:
+        return datetime.strptime(frame["time_utc"], "%Y-%m-%d %H:%M:%S")
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
+def _current_frames(racks: dict[str, dict], message: str) -> dict[str, dict]:
+    """Each rack's latest valid frame of one message, keeping only racks whose frame
+    is within RACK_FRESHNESS of the newest one: a rack that stopped reporting must
+    not hold the system figures at its last values."""
+    frames = {r: m[message] for r, m in racks.items() if m.get(message, {}).get("valid")}
+    times = {r: _frame_time(f) for r, f in frames.items()}
+    newest = max((t for t in times.values() if t), default=None)
+    if newest is None:
+        return frames
+    return {r: f for r, f in frames.items() if times[r] and newest - times[r] <= RACK_FRESHNESS}
+
+
+def system_readings(racks: dict[str, dict]) -> dict:
+    """Device-level readings from every rack (racks: rack id -> message -> latest frame).
+
+    Racks sit in parallel on one DC bus, so each figure combines differently:
+    voltage, SOC and SOH are the mean of the racks, current and power the sum,
+    temperature the hottest rack, cycle count the highest. Any fault on any rack
+    makes the device status "Fault". Only valid, current frames count.
+    """
+    out: dict = {}
+    status1 = _current_frames(racks, "Rack Status 1")
+    if status1:
+        sigs = [f["signals"] for f in status1.values()]
+        mean = lambda key: round(sum(s[key] for s in sigs) / len(sigs), 2)
+        out.update(
+            voltage=mean("pack_voltage"), soc=mean("soc"), soh=mean("soh"),
+            current=round(sum(s["rack_current"] for s in sigs), 2),
+            power=round(sum(s["pack_voltage"] * s["rack_current"] for s in sigs), 1),
+            racks_reporting=sorted(status1, key=int),
+        )
+    status5 = _current_frames(racks, "Rack Status 5")
+    if status5:
+        out["temperature"] = max(f["signals"]["max_cell_temp"] for f in status5.values())
+    faults = _current_frames(racks, "Rack Faults 1")
+    if faults:
+        rack_faults = {r: [n for n in FAULT_SIGNALS if f["signals"].get(n)] for r, f in faults.items()}
+        rack_faults = {r: names for r, names in sorted(rack_faults.items(), key=lambda kv: int(kv[0])) if names}
+        states = {f["signals"]["state"] for f in faults.values()} - {0}
+        out["faults"] = sorted({n for names in rack_faults.values() for n in names}, key=FAULT_SIGNALS.index)
+        out["rack_faults"] = rack_faults
+        out["cycle_count"] = max(f["signals"]["cycle_count"] for f in faults.values())
+        out["state"] = states.pop() if len(states) == 1 else (0 if not states else None)  # None: racks disagree
+        out["status"] = ("Fault" if rack_faults
+                         else STATES[out["state"]] if out["state"] is not None else "Mixed")
+    return out
 
 
 def battery_readings(frames_by_message: dict[str, dict]) -> dict:

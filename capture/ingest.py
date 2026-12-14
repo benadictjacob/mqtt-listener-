@@ -21,7 +21,7 @@ from datetime import datetime, timedelta, timezone
 
 import psycopg
 
-from can_signals import battery_readings, decode_frame
+from can_signals import decode_frame, system_readings
 from vendor_packet import Packet, decode
 
 # device_current_data columns filled from decoded CAN (and by the JSON simulator).
@@ -138,9 +138,8 @@ class Store:
             if previous is None or previous["time_utc"] <= f["time_utc"]:  # never let an older frame win
                 racks[f["message"]] = {k: f[k] for k in ("can_id", "dlc", "data", "time_utc", "valid", "signals", "invalid")}
 
-        # Battery fields come from the lowest-numbered rack (rack 0 on a single-rack system).
-        rack_ids = sorted(latest, key=int)
-        readings = battery_readings(latest[rack_ids[0]]) if rack_ids else {}
+        # Device-level figures combine every rack that is currently reporting.
+        readings = system_readings(latest)
         fresh_valid = any(f["valid"] for f in frames)
 
         conn.execute(
@@ -152,8 +151,12 @@ class Store:
                    if fresh_valid and any(k in readings for k in BATTERY_FIELDS) else {}),
             })),
         )
+        # bms_faults: every active fault name across racks; bms_rack_faults: rack -> names.
+        # Both are null when no rack sent a usable Rack Faults 1 frame (health unknown).
         state = {"can": latest, "can_received_at": at.isoformat(), "can_frames": packet.records,
-                 "bms_faults": readings.get("faults", [])}
+                 "bms_faults": readings.get("faults"), "bms_rack_faults": readings.get("rack_faults"),
+                 "bms_state": readings.get("state"), "bms_cycle_count": readings.get("cycle_count"),
+                 "racks_reporting": readings.get("racks_reporting")}
         columns = {k: readings[k] for k in (*BATTERY_FIELDS, "status") if k in readings}
         names = ",".join(columns)
         conn.execute(

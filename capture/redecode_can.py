@@ -32,7 +32,8 @@ def main(imei: str) -> None:
             "delete from telemetry_history where device_id=%s and payload->>'packet'='can'", (device_id,),
         ).rowcount
         conn.execute(
-            """update device_current_data set raw_data = raw_data - 'can' - 'can_frames' - 'can_received_at' - 'bms_faults',
+            """update device_current_data set raw_data = raw_data - 'can' - 'can_frames' - 'can_received_at' - 'bms_faults'
+                 - 'bms_rack_faults' - 'bms_state' - 'bms_cycle_count' - 'racks_reporting',
                  voltage=null, current=null, power=null, soc=null, soh=null, temperature=null, status=null
                where device_id=%s""",
             (device_id,),

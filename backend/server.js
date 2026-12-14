@@ -513,7 +513,7 @@ async function overview(user) {
   const alertRows = await query(
     `with scoped as (${scoped})
      select s.name, s.imei, s.customer_name, s.location, s.last_seen_at, s.created_at,
-       cd.temperature, cd.soc, cd.status, cd.raw_data->'bms_faults' as bms_faults,
+       cd.temperature, cd.soc, cd.status, cd.raw_data->'bms_faults' as bms_faults, cd.raw_data->'bms_rack_faults' as bms_rack_faults,
        s.last_seen_at > now() - ${ONLINE_WINDOW} as online
      from scoped s left join device_current_data cd on cd.device_id = s.id`,
     scope.args,
@@ -530,7 +530,12 @@ async function overview(user) {
     } else {
       const faults = Array.isArray(d.bms_faults) ? d.bms_faults : [];
       if (d.status === 'Fault' && faults.length) {
-        alerts.push({ type: 'fault', message: `${d.name} BMS fault: ${faults.map((f) => f.replace(/_/g, ' ')).join(', ')}`,
+        // Name the rack (CAN rack ID + 1, as on the device page) when the BMS reported per rack.
+        const perRack = d.bms_rack_faults && typeof d.bms_rack_faults === 'object' ? Object.entries(d.bms_rack_faults) : [];
+        const text = perRack.length
+          ? perRack.map(([rack, names]) => `rack ${Number(rack) + 1}: ${names.map((f) => f.replace(/_/g, ' ')).join(', ')}`).join('; ')
+          : faults.map((f) => f.replace(/_/g, ' ')).join(', ');
+        alerts.push({ type: 'fault', message: `${d.name} BMS fault: ${text}`,
           at: d.last_seen_at, source, code: d.imei, detail: 'Reported in the BMS Rack Faults 1 CAN message.' });
       }
       // LTE-only devices have no BMS readings yet; null must not count as a low value.
