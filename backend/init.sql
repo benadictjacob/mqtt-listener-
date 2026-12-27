@@ -111,3 +111,31 @@ create table if not exists alert_actions(
   updated_at timestamptz not null default now(),
   primary key(device_id, alert_key)
 );
+
+-- When each alarm started and cleared, written by the API's alarm recorder every minute.
+-- While a device is offline its other alarms stay open (their state is unknown, not cleared).
+create table if not exists alarm_events (
+  id bigserial primary key,
+  device_id text not null references devices(id) on delete cascade,
+  alert_key text not null,
+  kind text not null,
+  severity text not null,
+  rack int,
+  detail jsonb not null default '{}'::jsonb,
+  opened_at timestamptz not null,
+  closed_at timestamptz,
+  acknowledged_at timestamptz,
+  acknowledged_by text references app_users(id) on delete set null
+);
+create unique index if not exists alarm_events_open_idx on alarm_events(device_id, alert_key) where closed_at is null;
+create index if not exists alarm_events_opened_idx on alarm_events(opened_at);
+
+-- Rack readings summarised into 15-minute buckets by the API (rollupRacks), for fleet views.
+create table if not exists rack_rollup (
+  device_id text not null references devices(id) on delete cascade,
+  rack int not null,
+  t timestamptz not null,
+  soc float, kw float, gap float, tmax float, state int, trip boolean not null default false,
+  primary key(device_id, rack, t)
+);
+create index if not exists rack_rollup_t_idx on rack_rollup(t);

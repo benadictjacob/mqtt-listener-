@@ -585,6 +585,97 @@ const WARNING_FAULTS = new Set(['bmu_comm_warning', 'csm_comm_warning']);
 const alarmKey = (...parts) => parts.join(':').replace(/[^A-Za-z0-9_.:-]/g, '_').slice(0, 80);
 const canTime = (t) => (t ? `${String(t).replace(' ', 'T')}Z` : null);
 
+/* ---------------------------------------------------------- fleet racks */
+
+/* Every device the caller can see, with its latest per-rack CAN messages
+   (decoded into racks by the web app, as on the device page). */
+async function fleetRacks(user) {
+  const scope = customerScope(user, 1);
+  return query(
+    `select d.id, d.name, d.location, d.last_seen_at, d.customer_id, c.name as customer_name, c.vendor_id,
+       d.last_seen_at > now() - ${ONLINE_WINDOW} as online, cd.raw_data->'can' as can
+     from devices d join customers c on c.id = d.customer_id left join device_current_data cd on cd.device_id = d.id
+     where ${scope.sql} order by c.name, d.name`,
+    scope.args,
+  );
+}
+
+const TRIP_SQL = FAULT_KEYS.filter((k) => !WARNING_FAULTS.has(k))
+  .map((k) => `coalesce((s->>'${k}')::boolean, false)`).join(' or ');
+const ROLLUP_DAYS = 7;
+const ROLLUP_CHUNK_HOURS = 6;
+const ROLLUP_MS = 60_000;
+let rolling = false;
+
+/* Summarise the stored rack CAN messages into 15-minute buckets (rack_rollup), so
+   fleet views never unpack every message. Each run recomputes from the newest
+   bucket already summarised (it may have been partial) up to now, in chunks; the
+   first run fills the last 7 days. Per bucket: mean charge, mean power signed by
+   the Rack Faults 1 state, widest cell gap (highest minus lowest cell voltage, mV),
+   hottest cell, the most common state, and whether a protection fault was set.
+   Only messages that passed the range checks give readings. */
+async function rollupRacks() {
+  if (rolling) return;
+  rolling = true;
+  try {
+    const [{ start }] = await query(
+      `select greatest(coalesce(max(t), now() - interval '${ROLLUP_DAYS} days'), now() - interval '${ROLLUP_DAYS} days') as start from rack_rollup`,
+    );
+    for (let from = new Date(start); from < new Date(); from = new Date(from.getTime() + ROLLUP_CHUNK_HOURS * 3600e3)) {
+      const to = new Date(Math.min(Date.now() + 60e3, from.getTime() + ROLLUP_CHUNK_HOURS * 3600e3));
+      await query(
+        `insert into rack_rollup(device_id, rack, t, soc, kw, gap, tmax, state, trip)
+         with el as (
+           select h.device_id, h.received_at, (f->>'rack')::int as rack, f->>'message' as msg,
+             coalesce((f->>'valid')::boolean, false) as valid, f->'signals' as s
+           from telemetry_history h cross join lateral jsonb_array_elements(h.payload->'can') f
+           where h.payload->>'packet' = 'can' and h.received_at >= date_bin('15 minutes', $1::timestamptz, timestamptz '2000-01-01')
+             and h.received_at < $2 and f->>'message' in ('Rack Status 1', 'Rack Status 4', 'Rack Status 5', 'Rack Faults 1')
+         ), per as (
+           select device_id, received_at, rack,
+             max(case when msg = 'Rack Status 1' and valid then (s->>'soc')::float end) as soc,
+             max(case when msg = 'Rack Status 1' and valid then (s->>'pack_voltage')::float * abs((s->>'rack_current')::float) / 1000 end) as kw,
+             max(case when msg = 'Rack Status 4' and valid then ((s->>'max_cell_voltage')::float - (s->>'min_cell_voltage')::float) * 1000 end) as gap,
+             max(case when msg = 'Rack Status 5' and valid then (s->>'max_cell_temp')::float end) as tmax,
+             max(case when msg = 'Rack Faults 1' then (s->>'state')::int end) as state,
+             bool_or(case when msg = 'Rack Faults 1' and valid then (${TRIP_SQL}) end) as trip
+           from el group by device_id, received_at, rack
+         )
+         select device_id, rack, date_bin('15 minutes', received_at, timestamptz '2000-01-01') as t,
+           avg(soc), avg(kw * case state when 1 then 1 when 2 then -1 else 0 end), max(gap), max(tmax),
+           mode() within group (order by state), coalesce(bool_or(trip), false)
+         from per group by 1, 2, 3
+         on conflict (device_id, rack, t) do update set soc = excluded.soc, kw = excluded.kw, gap = excluded.gap,
+           tmax = excluded.tmax, state = excluded.state, trip = excluded.trip`,
+        [from, to],
+      );
+    }
+    await query(`delete from rack_rollup where t < now() - interval '${ROLLUP_DAYS + 1} days'`);
+  } catch (e) {
+    console.error('rack rollup:', e.message);
+  } finally {
+    rolling = false;
+  }
+}
+
+/* Per rack, from the rollup: 15-minute buckets over 24 h, or hourly over 7 days. */
+async function fleetRackHistory(user, params) {
+  const hours = Number(params.get('hours')) === 168 ? 168 : 24;
+  const scope = customerScope(user, 2);
+  const bucket = hours === 168 ? '1 hour' : '15 minutes';
+  const rows = await query(
+    `select date_bin('${bucket}'::interval, r.t, timestamptz '2000-01-01') as t, r.device_id, r.rack,
+       round(avg(r.soc)::numeric, 1)::float as soc, round(avg(r.kw)::numeric, 1)::float as kw,
+       round(max(r.gap)::numeric, 0)::float as gap, round(max(r.tmax)::numeric, 1)::float as tmax,
+       mode() within group (order by r.state) as state, bool_or(r.trip) as trip
+     from rack_rollup r join devices d on d.id = r.device_id join customers c on c.id = d.customer_id
+     where ${scope.sql} and r.t > now() - make_interval(hours => $1)
+     group by 1, 2, 3 order by 1`,
+    [hours, ...scope.args],
+  );
+  return { hours, bucket_minutes: hours === 168 ? 60 : 15, rows };
+}
+
 /* Every alarm active on one device now, from its latest data. Each has a stable key
    while it stays active, so acknowledgements and assignments can hang off it. */
 function deviceAlarms(d) {
@@ -674,6 +765,84 @@ async function listAlarms(user, params) {
       };
     })
     .sort((a, b) => !!a.acknowledged_at - !!b.acknowledged_at || rank[a.severity] - rank[b.severity] || new Date(b.at) - new Date(a.at));
+}
+
+/* ---------------------------------------------------------- alarm history */
+
+const ALARM_RECORD_MS = 60_000;
+let recording = false;
+
+/* Every minute: open an alarm_events row for each alarm that has just become active
+   and close the rows of alarms that have cleared, copying who acknowledged them.
+   While a device is offline only its offline alarm changes; its rack alarms are
+   unknown, not cleared. Never-connected devices are not recorded. */
+async function recordAlarms() {
+  if (recording) return;
+  recording = true;
+  try {
+    const rows = await query(
+      `select d.id, d.name, d.imei, d.location, d.last_seen_at, d.created_at, c.name as customer_name,
+         d.customer_id, c.vendor_id,
+         cd.temperature, cd.soc, cd.raw_data->'can' as can, d.last_seen_at > now() - ${ONLINE_WINDOW} as online
+       from devices d join customers c on c.id = d.customer_id left join device_current_data cd on cd.device_id = d.id`,
+    );
+    const open = await query('select id, device_id, alert_key from alarm_events where closed_at is null');
+    const isOpen = new Set(open.map((o) => `${o.device_id}|${o.alert_key}`));
+    const active = new Set();
+    const offline = new Set(rows.filter((d) => d.last_seen_at && !d.online).map((d) => d.id));
+    for (const d of rows) {
+      for (const a of deviceAlarms(d)) {
+        if (a.kind === 'never') continue;
+        const id = `${d.id}|${a.key}`;
+        active.add(id);
+        if (isOpen.has(id)) continue;
+        const detail = Object.fromEntries(['fault', 'valid', 'message', 'values', 'value', 'limit'].filter((k) => a[k] !== undefined).map((k) => [k, a[k]]));
+        await query(
+          `insert into alarm_events(device_id, alert_key, kind, severity, rack, detail, opened_at)
+           values($1, $2, $3, $4, $5, $6, case when $3 = 'offline' then $7::timestamptz + ${ONLINE_WINDOW} else now() end)
+           on conflict do nothing`,
+          [d.id, a.key, a.kind, a.severity, a.rack, JSON.stringify(detail), d.last_seen_at],
+        );
+      }
+    }
+    const done = open.filter((o) => !active.has(`${o.device_id}|${o.alert_key}`) && !(offline.has(o.device_id) && o.alert_key !== 'device:offline'));
+    if (done.length) {
+      await query(
+        `update alarm_events e set closed_at = now(), acknowledged_at = a.acknowledged_at, acknowledged_by = a.acknowledged_by
+         from (select e2.id, x.acknowledged_at, x.acknowledged_by from alarm_events e2
+               left join alert_actions x on x.device_id = e2.device_id and x.alert_key = e2.alert_key
+               where e2.id = any($1::bigint[])) a
+         where e.id = a.id`,
+        [done.map((o) => o.id)],
+      );
+    }
+  } catch (e) {
+    console.error('alarm recorder:', e.message);
+  } finally {
+    recording = false;
+  }
+}
+
+/* Alarms active at any time in the last N days (default 7, at most 30), newest first. */
+async function alarmHistory(user, params) {
+  const days = Math.min(30, Math.max(1, Number(params.get('days')) || 7));
+  const scope = customerScope(user, 2);
+  const args = [days, ...scope.args];
+  let where = scope.sql;
+  if (params.get('device_id')) {
+    args.push(params.get('device_id'));
+    where += ` and d.id = $${args.length}`;
+  }
+  return query(
+    `select e.id::text, e.device_id, d.name as device_name, d.customer_id, c.vendor_id, c.name as customer_name, d.location, d.imei,
+       e.alert_key as key, e.kind, e.severity, e.rack, e.detail, e.opened_at, e.closed_at,
+       e.acknowledged_at, u.full_name as acknowledged_by_name
+     from alarm_events e join devices d on d.id = e.device_id join customers c on c.id = d.customer_id
+     left join app_users u on u.id = e.acknowledged_by
+     where ${where} and (e.closed_at is null or e.closed_at > now() - make_interval(days => $1))
+     order by e.opened_at desc limit 2000`,
+    args,
+  );
 }
 
 /* Acknowledge (or un-acknowledge) an alert and/or set who it is assigned to. */
@@ -907,6 +1076,9 @@ async function route(req, res) {
   }
   if (m === 'GET' && p === '/api/alarms') return send(res, 200, await listAlarms(user, url.searchParams));
   if (m === 'GET' && p === '/api/fleet/power') return send(res, 200, await fleetPower(user, url.searchParams));
+  if (m === 'GET' && p === '/api/fleet/racks') return send(res, 200, await fleetRacks(user));
+  if (m === 'GET' && p === '/api/fleet/rack-history') return send(res, 200, await fleetRackHistory(user, url.searchParams));
+  if (m === 'GET' && p === '/api/alarms/history') return send(res, 200, await alarmHistory(user, url.searchParams));
   if (m === 'GET' && p === '/api/fleet/reporting') return send(res, 200, await reporting(user));
   if (m === 'POST' && (match = p.match(/^\/api\/devices\/([^/]+)\/alert-actions$/))) {
     return send(res, 200, await updateAlertAction(req, user, decodeURIComponent(match[1])));
@@ -956,3 +1128,8 @@ async function bootstrapAdmin() {
 await pool.query(fs.readFileSync(path.join(dir, 'init.sql'), 'utf8'));
 await bootstrapAdmin();
 server.listen(8000, '0.0.0.0', () => console.log('BMS API listening on :8000'));
+// Alarm history: record once the schema is in place, then every minute.
+setTimeout(recordAlarms, 5000);
+setInterval(recordAlarms, ALARM_RECORD_MS);
+setTimeout(rollupRacks, 8000);
+setInterval(rollupRacks, ROLLUP_MS);
