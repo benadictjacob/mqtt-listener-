@@ -73,6 +73,8 @@ create unique index if not exists customers_code_key on customers(code);
 create index if not exists customers_vendor_idx on customers(vendor_id);
 create index if not exists devices_customer_idx on devices(customer_id);
 create index if not exists telemetry_history_device_time_idx on telemetry_history(device_id, received_at desc);
+-- Fleet-wide history (fleet power) reads by time across every device.
+create index if not exists telemetry_history_time_idx on telemetry_history(received_at);
 
 -- Every vendor "$...*" packet received over raw TCP or MQTT, decoded or not,
 -- including packets from IMEIs nobody has registered yet. The module resends
@@ -92,3 +94,20 @@ create table if not exists raw_packets(
 );
 create index if not exists raw_packets_time_idx on raw_packets(received_at desc);
 create index if not exists raw_packets_imei_idx on raw_packets(imei, received_at desc);
+
+-- Operator actions on a device's alerts. Alerts are worked out from the latest
+-- data (BMS fault flags, out-of-range messages), so they have no row of their
+-- own: an action is keyed by the device and the alert's key, e.g. 'rack1:fuse'.
+-- When an alert clears, its row is removed, so a fault that comes back is
+-- unacknowledged and unassigned again.
+create table if not exists alert_actions(
+  device_id text not null references devices(id) on delete cascade,
+  alert_key text not null,
+  acknowledged_at timestamptz,
+  acknowledged_by text references app_users(id) on delete set null,
+  assignee_id text references app_users(id) on delete set null,
+  assigned_at timestamptz,
+  assigned_by text references app_users(id) on delete set null,
+  updated_at timestamptz not null default now(),
+  primary key(device_id, alert_key)
+);

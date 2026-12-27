@@ -360,8 +360,18 @@ async function createCustomer(req, user) {
 
 /* --------------------------------------------------------------- devices */
 
+/* position: the last location the gateway's LTE module sent (raw_data.lte),
+   for the site map; null until a message with numeric lat/lon arrives. */
 const DEVICE_COLUMNS = `d.id, d.customer_id, d.imei, d.imei as device_identifier, d.name, d.device_type,
-  d.location, d.status, d.last_seen_at, d.created_at, c.name as customer_name, c.vendor_id`;
+  d.location, d.status, d.last_seen_at, d.created_at, c.name as customer_name, c.vendor_id,
+  (select v.name from vendors v where v.id = c.vendor_id) as vendor_name,
+  (select case when jsonb_typeof(cd.raw_data->'lte'->'lat') = 'number' and jsonb_typeof(cd.raw_data->'lte'->'lon') = 'number'
+     then jsonb_build_object(
+       'lat', cd.raw_data->'lte'->'lat', 'lon', cd.raw_data->'lte'->'lon',
+       'gps_fix', cd.raw_data->'lte'->'gps_fix', 'satellites', cd.raw_data->'lte'->'satellites',
+       'signal', cd.raw_data->'lte'->'signal', 'operator', cd.raw_data->'lte'->'operator',
+       'time_utc', cd.raw_data->'lte'->'time_utc') end
+   from device_current_data cd where cd.device_id = d.id) as position`;
 
 async function listDevices(user, params) {
   const scope = customerScope(user, 1);
@@ -465,6 +475,242 @@ const ONLINE_WINDOW = "interval '20 minutes'";
 // Readings that put an online device into "needs attention".
 const HIGH_TEMPERATURE_C = 45;
 const LOW_SOC_PCT = 15;
+
+/* --------------------------------------------------------- alert actions */
+
+const ALERT_KEY = /^[A-Za-z0-9_.:-]{1,80}$/;
+const ACTION_COLUMNS = `a.alert_key, a.acknowledged_at, a.assignee_id, a.assigned_at, a.updated_at,
+  (select full_name from app_users u where u.id = a.acknowledged_by) as acknowledged_by_name,
+  (select full_name from app_users u where u.id = a.assignee_id) as assignee_name`;
+
+/* Everyone who can see the device: admins, the vendor's users and the customer's users. */
+async function assignees(user, id) {
+  const device = await getDevice(user, id);
+  return query(
+    `select id, full_name, role from app_users
+      where role = 'admin' or (role = 'vendor' and vendor_id = $1) or (role = 'customer' and customer_id = $2)
+      order by case role when 'customer' then 0 when 'vendor' then 1 else 2 end, full_name`,
+    [device.vendor_id, device.customer_id],
+  );
+}
+
+/* ------------------------------------------------------- fleet history */
+
+// Days are counted in India time: the fleet is in India.
+const FLEET_TZ = 'Asia/Kolkata';
+const POWER_RANGES = { 1: '2 minutes', 6: '5 minutes', 24: '15 minutes' };
+
+/* Fleet power over the last 1, 6 or 24 hours, in kW: positive charging, negative
+   discharging. Per rack, power is pack voltage × |current| from Rack Status 1,
+   signed by the state in the same message's Rack Faults 1 (the BMS current sign
+   is not documented). Racks are averaged within each bucket, then summed. */
+async function fleetPower(user, params) {
+  const hours = [1, 6, 24].includes(Number(params.get('hours'))) ? Number(params.get('hours')) : 24;
+  const scope = customerScope(user, 2);
+  return query(
+    `with el as (
+       -- Only the numbers needed, not the whole signals object: sorting that is the slow part.
+       select h.device_id, h.received_at, (f->>'rack')::int as rack, f->>'message' as msg,
+         coalesce((f->>'valid')::boolean, false) as valid,
+         (f->'signals'->>'pack_voltage')::float * abs((f->'signals'->>'rack_current')::float) / 1000 as kw,
+         (f->'signals'->>'state')::int as state
+       from telemetry_history h
+       join devices d on d.id = h.device_id join customers c on c.id = d.customer_id
+       cross join lateral jsonb_array_elements(h.payload->'can') f
+       where ${scope.sql} and h.payload->>'packet' = 'can' and h.received_at > now() - make_interval(hours => $1)
+         and f->>'message' in ('Rack Status 1', 'Rack Faults 1')
+     ), per as (
+       select device_id, received_at, rack,
+         max(case when msg = 'Rack Status 1' and valid then kw end) as kw,
+         max(case when msg = 'Rack Faults 1' then state end) as state
+       from el group by device_id, received_at, rack
+     ), b as (
+       select date_bin('${POWER_RANGES[hours]}'::interval, received_at, timestamptz '2000-01-01') as t, device_id, rack,
+         avg(kw * case state when 1 then 1 when 2 then -1 else 0 end) as kw
+       from per where kw is not null group by 1, 2, 3
+     )
+     select t, round(sum(kw)::numeric, 1)::float as kw, count(distinct device_id)::int as devices, count(*)::int as racks
+     from b group by t order by t`,
+    [hours, ...scope.args],
+  );
+}
+
+/* For each device the caller can see, how many hours of each of the last 14 days
+   (India time) it sent at least one message in. */
+async function reporting(user) {
+  const scope = customerScope(user, 1);
+  const devices = await query(
+    `select d.id, d.name, d.created_at, d.last_seen_at from devices d join customers c on c.id = d.customer_id
+     where ${scope.sql} order by d.name`,
+    scope.args,
+  );
+  const rows = await query(
+    `select th.device_id, (th.received_at at time zone '${FLEET_TZ}')::date::text as day,
+       count(distinct date_trunc('hour', th.received_at))::int as hours
+     from telemetry_history th join devices d on d.id = th.device_id join customers c on c.id = d.customer_id
+     where ${scope.sql} and th.received_at >= ((now() at time zone '${FLEET_TZ}')::date - 13) at time zone '${FLEET_TZ}'
+     group by 1, 2`,
+    scope.args,
+  );
+  const [{ today, hour }] = await query(
+    `select (now() at time zone '${FLEET_TZ}')::date::text as today, extract(hour from now() at time zone '${FLEET_TZ}')::int as hour`,
+  );
+  const days = Array.from({ length: 14 }, (_, i) => {
+    const t = new Date(`${today}T00:00:00Z`);
+    t.setUTCDate(t.getUTCDate() - 13 + i);
+    return t.toISOString().slice(0, 10);
+  });
+  const got = new Map(rows.map((r) => [`${r.device_id}|${r.day}`, r.hours]));
+  return {
+    days,
+    hours_today: hour + 1,
+    devices: devices.map((d) => ({ ...d, hours: days.map((day) => got.get(`${d.id}|${day}`) ?? 0) })),
+  };
+}
+
+/* ---------------------------------------------------------------- alarms */
+
+// Rack Faults 1 bits, as decoded into each frame's signals. The names, reasons and
+// next steps live in the web app (canRacks.ts); the server only says which are set.
+const FAULT_KEYS = [
+  'over_voltage', 'under_voltage', 'charge_over_temp', 'discharge_over_temp', 'charge_under_temp',
+  'discharge_under_temp', 'discharge_over_current_slow', 'discharge_over_current_fast',
+  'charge_over_current_slow', 'charge_over_current_fast', 'positive_contactor_weld',
+  'negative_contactor_weld', 'fuse', 'manual_rotary_switch', 'precharge', 'insulation_negative',
+  'insulation_positive', 'bmu_comm_fault', 'bmu_comm_warning', 'csm_comm_fault', 'csm_comm_warning',
+];
+const WARNING_FAULTS = new Set(['bmu_comm_warning', 'csm_comm_warning']);
+
+/* Same as alertKey() in the web app, so both name an alarm the same way. */
+const alarmKey = (...parts) => parts.join(':').replace(/[^A-Za-z0-9_.:-]/g, '_').slice(0, 80);
+const canTime = (t) => (t ? `${String(t).replace(' ', 'T')}Z` : null);
+
+/* Every alarm active on one device now, from its latest data. Each has a stable key
+   while it stays active, so acknowledgements and assignments can hang off it. */
+function deviceAlarms(d) {
+  const base = {
+    device_id: d.id, device_name: d.name, customer_id: d.customer_id, vendor_id: d.vendor_id,
+    customer_name: d.customer_name, location: d.location, imei: d.imei,
+  };
+  const out = [];
+  if (!d.last_seen_at) {
+    out.push({ ...base, key: 'device:never', kind: 'never', severity: 'info', rack: null, at: d.created_at });
+    return out;
+  }
+  // An offline device raises one alarm: its rack readings are last known, shown on its page, not alarms.
+  if (!d.online) {
+    out.push({ ...base, key: 'device:offline', kind: 'offline', severity: 'fault', rack: null, at: d.last_seen_at });
+    return out;
+  }
+  const can = d.can && typeof d.can === 'object' ? d.can : {};
+  for (const rack of Object.keys(can).filter((k) => /^\d+$/.test(k)).sort((a, b) => a - b)) {
+    const messages = can[rack] || {};
+    const f1 = messages['Rack Faults 1'];
+    if (f1?.signals) {
+      for (const fault of FAULT_KEYS.filter((k) => f1.signals[k] === true)) {
+        out.push({ ...base, key: alarmKey(`rack${rack}`, fault), kind: 'bms', fault, valid: f1.valid !== false,
+          severity: WARNING_FAULTS.has(fault) ? 'warning' : 'fault', rack: Number(rack), at: canTime(f1.time_utc) ?? d.last_seen_at });
+      }
+    }
+    for (const [name, f] of Object.entries(messages)) {
+      if (!f || f.valid !== false) continue;
+      const bad = [...new Set(Array.isArray(f.invalid) ? f.invalid : [])];
+      out.push({ ...base, key: alarmKey(`rack${rack}`, 'range', f.can_id), kind: 'range', severity: 'warning', rack: Number(rack),
+        message: name, values: bad.map((k) => `${k.replace(/_/g, ' ')} ${f.signals?.[k]}`).join(', '), at: canTime(f.time_utc) ?? d.last_seen_at });
+    }
+  }
+  if (d.temperature != null && d.temperature >= HIGH_TEMPERATURE_C) {
+    out.push({ ...base, key: 'device:hot', kind: 'hot', severity: 'warning', rack: null, value: d.temperature, limit: HIGH_TEMPERATURE_C, at: d.last_seen_at });
+  }
+  if (d.soc != null && d.soc <= LOW_SOC_PCT) {
+    out.push({ ...base, key: 'device:low_soc', kind: 'low_soc', severity: 'warning', rack: null, value: d.soc, limit: LOW_SOC_PCT, at: d.last_seen_at });
+  }
+  return out;
+}
+
+/* The caller's active alarms, each with its acknowledgement and assignment, most
+   urgent first: unacknowledged before acknowledged, faults before warnings, newest first.
+   Actions on alarms that have cleared are removed, so a returning alarm starts fresh. */
+async function listAlarms(user, params) {
+  const scope = customerScope(user, 1);
+  const args = [...scope.args];
+  let where = scope.sql;
+  if (params.get('device_id')) {
+    args.push(params.get('device_id'));
+    where += ` and d.id = $${args.length}`;
+  }
+  const rows = await query(
+    `select d.id, d.name, d.imei, d.location, d.last_seen_at, d.created_at, c.name as customer_name,
+       d.customer_id, c.vendor_id,
+       cd.temperature, cd.soc, cd.raw_data->'can' as can, d.last_seen_at > now() - ${ONLINE_WINDOW} as online
+     from devices d join customers c on c.id = d.customer_id left join device_current_data cd on cd.device_id = d.id
+     where ${where}`,
+    args,
+  );
+  if (params.get('device_id') && !rows.length) throw new HttpError(404, 'Device not found');
+  const alarms = rows.flatMap(deviceAlarms);
+  const ids = rows.map((r) => r.id);
+  if (ids.length) {
+    await query(
+      `delete from alert_actions where device_id = any($1::text[]) and not (device_id || '|' || alert_key = any($2::text[]))`,
+      [ids, alarms.map((a) => `${a.device_id}|${a.key}`)],
+    );
+  }
+  const actions = ids.length
+    ? await query(`select a.device_id, ${ACTION_COLUMNS} from alert_actions a where a.device_id = any($1::text[])`, [ids])
+    : [];
+  const byKey = new Map(actions.map((a) => [`${a.device_id}|${a.alert_key}`, a]));
+  const rank = { fault: 0, warning: 1, info: 2 };
+  return alarms
+    .map((a) => {
+      const act = byKey.get(`${a.device_id}|${a.key}`);
+      return {
+        ...a,
+        acknowledged_at: act?.acknowledged_at ?? null,
+        acknowledged_by_name: act?.acknowledged_by_name ?? null,
+        assignee_id: act?.assignee_id ?? null,
+        assignee_name: act?.assignee_name ?? null,
+        assigned_at: act?.assigned_at ?? null,
+      };
+    })
+    .sort((a, b) => !!a.acknowledged_at - !!b.acknowledged_at || rank[a.severity] - rank[b.severity] || new Date(b.at) - new Date(a.at));
+}
+
+/* Acknowledge (or un-acknowledge) an alert and/or set who it is assigned to. */
+async function updateAlertAction(req, user, id) {
+  await getDevice(user, id);
+  const body = await readBody(req);
+  const key = typeof body.key === 'string' ? body.key : '';
+  if (!ALERT_KEY.test(key)) throw new HttpError(400, 'Alert key is invalid');
+  const ack = 'acknowledged' in body ? Boolean(body.acknowledged) : undefined;
+  const assign = 'assignee_id' in body;
+  if (ack === undefined && !assign) throw new HttpError(400, 'Nothing to change');
+  let assignee = null;
+  if (assign && body.assignee_id !== null) {
+    if (typeof body.assignee_id !== 'string') throw new HttpError(400, 'Assignee is invalid');
+    if (!(await assignees(user, id)).some((u) => u.id === body.assignee_id)) {
+      throw new HttpError(400, 'That person cannot see this device');
+    }
+    assignee = body.assignee_id;
+  }
+  await query(
+    `insert into alert_actions(device_id, alert_key, acknowledged_at, acknowledged_by, assignee_id, assigned_at, assigned_by)
+     values($1, $2,
+       case when $3::boolean then now() end, case when $3::boolean then $4 end,
+       case when $5::boolean then $6 end, case when $5::boolean and $6::text is not null then now() end, case when $5::boolean then $4 end)
+     on conflict(device_id, alert_key) do update set
+       acknowledged_at = case when $3::boolean is null then alert_actions.acknowledged_at when $3 then coalesce(alert_actions.acknowledged_at, now()) end,
+       acknowledged_by = case when $3::boolean is null then alert_actions.acknowledged_by when $3 then coalesce(alert_actions.acknowledged_by, $4) end,
+       assignee_id = case when $5::boolean then $6 else alert_actions.assignee_id end,
+       assigned_at = case when not $5::boolean then alert_actions.assigned_at when $6::text is null then null
+                          when alert_actions.assignee_id is distinct from $6 then now() else alert_actions.assigned_at end,
+       assigned_by = case when $5::boolean then $4 else alert_actions.assigned_by end,
+       updated_at = now()`,
+    [id, key, ack ?? null, user.id, assign, assignee],
+  );
+  const [row] = await query(`select ${ACTION_COLUMNS} from alert_actions a where a.device_id = $1 and a.alert_key = $2`, [id, key]);
+  return row;
+}
 
 /* Dashboard figures for whatever the caller can see: the whole fleet for an
    admin, a vendor's customers, or a customer's own devices. */
@@ -658,6 +904,15 @@ async function route(req, res) {
   }
   if (m === 'GET' && (match = p.match(/^\/api\/devices\/([^/]+)\/racks\/history$/))) {
     return send(res, 200, await rackHistory(user, decodeURIComponent(match[1]), url.searchParams));
+  }
+  if (m === 'GET' && p === '/api/alarms') return send(res, 200, await listAlarms(user, url.searchParams));
+  if (m === 'GET' && p === '/api/fleet/power') return send(res, 200, await fleetPower(user, url.searchParams));
+  if (m === 'GET' && p === '/api/fleet/reporting') return send(res, 200, await reporting(user));
+  if (m === 'POST' && (match = p.match(/^\/api\/devices\/([^/]+)\/alert-actions$/))) {
+    return send(res, 200, await updateAlertAction(req, user, decodeURIComponent(match[1])));
+  }
+  if (m === 'GET' && (match = p.match(/^\/api\/devices\/([^/]+)\/assignees$/))) {
+    return send(res, 200, await assignees(user, decodeURIComponent(match[1])));
   }
   if (m === 'GET' && (match = p.match(/^\/api\/devices\/([^/]+)$/))) {
     return send(res, 200, await getDevice(user, decodeURIComponent(match[1])));
